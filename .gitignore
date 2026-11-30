@@ -1,0 +1,7 @@
+/dist/
+/bin/
+/obj/
+*.csv
+*.csv.tmp
+*.exe
+*.zip
