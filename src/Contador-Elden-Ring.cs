@@ -21,6 +21,9 @@ using Windows.Storage.Streams;
 [assembly: AssemblyTitle(Program.ProductName)]
 [assembly: AssemblyProduct(Program.ProductName)]
 [assembly: AssemblyDescription(Program.ProductName + " · Contador de tentativas de chefes do Elden Ring")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1.0")]
 
 internal static class EldenTela {
     [StructLayout(LayoutKind.Sequential)]
@@ -77,9 +80,9 @@ internal static class EldenTela {
         }
     }
 
-    public static Bitmap Crop(Bitmap frame, Rectangle area, int maxDimension = int.MaxValue) {
+    public static Bitmap Crop(Bitmap frame, Rectangle area, int maxDimension = int.MaxValue, double upscale = 2.0) {
         area.Intersect(new Rectangle(0, 0, frame.Width, frame.Height));
-        double scale = Math.Min(2.0, (double)Math.Min(maxDimension, OcrEngine.MaxImageDimension) /
+        double scale = Math.Min(upscale, (double)Math.Min(maxDimension, OcrEngine.MaxImageDimension) /
             Math.Max(area.Width, area.Height));
         var crop = new Bitmap((int)(area.Width * scale), (int)(area.Height * scale), PixelFormat.Format24bppRgb);
         using (Graphics g = Graphics.FromImage(crop)) {
@@ -90,61 +93,134 @@ internal static class EldenTela {
     }
 
     public sealed class Bar {
-        public int X, Y, Width, Rows;
+        public int X, Y, Width;
+        public double Health;
     }
 
-    public static List<Bar> FindBars(Bitmap frame, BossHud anchor = null) {
+    public static List<Bar> FindBars(Bitmap frame) {
         int w = frame.Width, h = frame.Height;
-        var region = new Rectangle(0, (int)(h * .77), w, (int)(h * .22));
+        var region = new Rectangle(0, (int)(h * .72), w, (int)(h * .22));
         BitmapData data = frame.LockBits(region, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
         var bars = new List<Bar>();
         try {
-            byte[] row = new byte[Math.Abs(data.Stride)];
-            Bar active = null;
-            int minimum = Math.Max(35, (int)(w * .08));
-            int gapLimit = Math.Max(2, w / 450);
-            for (int y = 0; y < region.Height; y++) {
-                Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, row.Length);
-                int bestX = -1, bestWidth = 0, runStart = -1, lastRed = -1;
-                for (int x = (int)(w * .10); x < w * .94; x++) {
-                    int offset = x * 3;
-                    int b = row[offset], g = row[offset + 1], r = row[offset + 2];
-                    if (r >= 56 && r - g >= 22 && r - b >= 19 && r >= g * 1.40 && r >= b * 1.33) {
-                        if (runStart < 0) runStart = x;
-                        lastRed = x;
+            int stride = Math.Abs(data.Stride);
+            var pixels = new byte[stride * region.Height];
+            for (int y = 0; y < region.Height; y++)
+                Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), pixels, y * stride, stride);
+
+            // The thin lower border remains visible even when the red health fill is empty.
+            int thickness = Math.Max(2, (int)Math.Round(h / 450.0));
+            int gap = Math.Max(5, w / 110);
+            int step = Math.Max(2, w / 360);
+            int innerLeft = (int)(w * .28), innerRight = (int)(w * .72);
+            int segmentWidth = (innerRight - innerLeft) / 8;
+            int bestScore = 0;
+            Bar previous = null;
+            for (int y = thickness + 1; y < region.Height - thickness; y++) {
+                int row = y * stride, vertical = thickness * stride;
+                int segments = 0, score = 0;
+                for (int i = 0; i < 8; i++) {
+                    int hits = 0, count = 0;
+                    int start = innerLeft + i * segmentWidth;
+                    for (int x = start; x < start + segmentWidth; x += step) {
+                        if (BorderPixel(pixels, row + x * 3, vertical)) hits++;
+                        count++;
                     }
-                    if (runStart < 0 || (x - lastRed <= gapLimit && x + 1 < (int)Math.Ceiling(w * .94)))
-                        continue;
-                    int length = lastRed - runStart + 1;
-                    bool tracked = anchor != null && anchor.Matches(runStart, y + region.Top, frame.Size);
-                    if (runStart >= w * .12 && runStart <= w * .36 && length > bestWidth &&
-                        (length >= minimum || (tracked && length >= w * .022))) {
-                        bestX = runStart;
-                        bestWidth = length;
-                    }
-                    runStart = -1;
+                    if (hits * 5 >= count * 3) segments++;
+                    score += hits;
                 }
-                if (bestX >= 0 && active != null &&
-                    Math.Abs(bestX - active.X) <= gapLimit &&
-                    Math.Abs(bestWidth - active.Width) <= Math.Max(10, w / 80)) {
-                    active.Rows++;
-                } else {
-                    AddBar(bars, active, h);
-                    active = bestX < 0 ? null : new Bar {
-                        X = bestX, Y = y + region.Top, Width = bestWidth, Rows = 1
-                    };
-                }
+                if (segments < 7 || (previous != null && y + region.Top - previous.Y <= thickness * 2 && score <= bestScore))
+                    continue;
+
+                int left = BorderEnd(pixels, row, vertical, innerLeft, (int)(w * .16), -1, gap);
+                int right = BorderEnd(pixels, row, vertical, innerRight - 1, (int)(w * .84), 1, gap);
+                int width = right - left + 1;
+                if (width < w * .46 || width > w * .66 || Math.Abs(left + right - w) > w * .057) continue;
+                var bar = new Bar { X = left, Y = y + region.Top, Width = width };
+                bar.Health = ReadHealth(pixels, stride, y, left, right, Math.Max(3, h / 105));
+                if (previous != null && bar.Y - previous.Y <= thickness * 2) bars[bars.Count - 1] = bar;
+                else bars.Add(bar);
+                previous = bar;
+                bestScore = score;
             }
-            AddBar(bars, active, h);
         }
         finally { frame.UnlockBits(data); }
-        bars.Sort((a, b) => b.Width.CompareTo(a.Width));
+        bars.Reverse();
         return bars;
     }
 
-    private static void AddBar(List<Bar> bars, Bar bar, int height) {
-        if (bar != null && bar.Rows >= Math.Max(2, height / 650)
-            && bar.Rows <= Math.Max(12, height / 72)) bars.Add(bar);
+    private static int Luma(byte[] pixels, int offset) {
+        return (pixels[offset + 2] + 2 * pixels[offset + 1] + pixels[offset]) / 4;
+    }
+
+    private static bool BorderPixel(byte[] pixels, int offset, int vertical) {
+        int value = Luma(pixels, offset);
+        return value >= 31 && pixels[offset + 2] + 3 >= pixels[offset] &&
+            value >= Math.Max(Luma(pixels, offset - vertical), Luma(pixels, offset + vertical)) + 9;
+    }
+
+    private static int BorderEnd(byte[] pixels, int row, int vertical, int start, int limit, int direction, int gap) {
+        int last = start;
+        for (int x = start; x != limit && Math.Abs(x - last) <= gap; x += direction) {
+            if (BorderPixel(pixels, row + x * 3, vertical)) last = x;
+        }
+        return last;
+    }
+
+    private static double ReadHealth(byte[] pixels, int stride, int row, int left, int right, int depth) {
+        int last = left, gap = Math.Max(6, (right - left) / 26);
+        for (int x = left + 2; x <= right && x - last <= gap; x += 2) {
+            int redRows = 0;
+            for (int y = Math.Max(0, row - depth); y < row; y++) {
+                int offset = y * stride + x * 3;
+                int red = pixels[offset + 2], green = pixels[offset + 1], blue = pixels[offset];
+                if (red >= 32 && red - green >= 18 && red - blue >= 15 && red >= green * 1.40)
+                    redRows++;
+            }
+            if (redRows >= Math.Max(2, depth / 3)) last = x;
+        }
+        return (double)(last - left) / (right - left);
+    }
+
+    public static bool IsDarkFrame(Bitmap frame) {
+        int brightSamples = 0;
+        for (int y = 1; y < 9; y++) {
+            for (int x = 1; x < 13; x++) {
+                Color pixel = frame.GetPixel(x * frame.Width / 13, y * frame.Height / 9);
+                if (Math.Max(pixel.R, Math.Max(pixel.G, pixel.B)) > 30 && ++brightSamples > 4)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    public static void IsolateHudLetters(Bitmap image) {
+        var data = image.LockBits(new Rectangle(0, 0, image.Width, image.Height),
+            ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
+        try {
+            int stride = Math.Abs(data.Stride);
+            var pixels = new byte[stride * image.Height];
+            var row = new byte[stride];
+            for (int y = 0; y < image.Height; y++)
+                Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), pixels, y * stride, stride);
+            int radius = Math.Max(3, image.Height / 14);
+            for (int y = 0; y < image.Height; y++) {
+                for (int x = 0; x < image.Width; x++) {
+                    int pixel = y * stride + x * 3;
+                    int left = y * stride + Math.Max(0, x - radius) * 3;
+                    int right = y * stride + Math.Min(image.Width - 1, x + radius) * 3;
+                    int upper = Math.Max(0, y - radius) * stride + x * 3;
+                    int lower = Math.Min(image.Height - 1, y + radius) * stride + x * 3;
+                    int dark = (Math.Min(Luma(pixels, left), Luma(pixels, right)) +
+                        Math.Min(Luma(pixels, upper), Luma(pixels, lower))) / 2;
+                    int light = Luma(pixels, pixel);
+                    int red = pixels[pixel + 2], blue = pixels[pixel];
+                    bool letter = light >= 93 && light >= dark + 18 && red - blue <= 61;
+                    row[x * 3] = row[x * 3 + 1] = row[x * 3 + 2] = letter ? (byte)0 : (byte)255;
+                }
+                Marshal.Copy(row, 0, IntPtr.Add(data.Scan0, y * data.Stride), stride);
+            }
+        } finally { image.UnlockBits(data); }
     }
 
     public static bool IsolateBannerText(Bitmap image, bool golden) {
@@ -173,19 +249,19 @@ internal static class EldenTela {
 
 internal sealed class BossHud {
     public readonly string Name;
-    public readonly double HealthWidth;
+    public readonly double Health;
     private readonly double x, y;
 
     public BossHud(string name, EldenTela.Bar bar, System.Drawing.Size size) {
         Name = name;
         x = (double)bar.X / size.Width;
         y = (double)bar.Y / size.Height;
-        HealthWidth = (double)bar.Width / size.Width;
+        Health = bar.Health;
     }
 
     public bool Matches(int barX, int barY, System.Drawing.Size size) {
-        return Math.Abs(x - (double)barX / size.Width) <= .014 &&
-            Math.Abs(y - (double)barY / size.Height) <= .011;
+        return Math.Abs(x - (double)barX / size.Width) <= .023 &&
+            Math.Abs(y - (double)barY / size.Height) <= .014;
     }
 }
 
@@ -264,22 +340,45 @@ internal sealed class HudReader {
     }
 
     public BossHud GetBoss(Bitmap frame, IEnumerable<EldenTela.Bar> bars) {
-        int height = Math.Max(20, (int)(frame.Height * .039));
-        int margin = Math.Max(6, (int)(frame.Width * .008));
+        int height = Math.Max(24, (int)(frame.Height * .049));
+        int margin = Math.Max(6, (int)(frame.Width * .010));
         foreach (var bar in bars.Take(3)) {
             int left = Math.Max(0, bar.X - margin);
-            var area = new Rectangle(left, bar.Y - height, (int)(frame.Width * .50), height);
-            using (var crop = EldenTela.Crop(frame, area)) {
+            int aboveBorder = Math.Max(3, frame.Height / 115);
+            var area = new Rectangle(left, bar.Y - height, (int)(frame.Width * .35), height - aboveBorder);
+            using (var crop = EldenTela.Crop(frame, area, 1800, 3.0)) {
                 double scale = (double)crop.Width / area.Width;
-                foreach (var line in ReadText(crop).Lines) {
-                    if (line.Words.Count == 0) continue;
-                    var first = line.Words[0].BoundingRect;
-                    string name = Regex.Replace(line.Text, @"\s+\d+[.,]?\d*\s*$", "").Trim(' ', '|');
-                    if (first.X <= margin * scale * 2.5 && first.Bottom >= crop.Height * .48 &&
-                        name.Length >= 3 && name.Length <= 80 && Regex.Matches(name, @"\p{L}").Count >= 3 &&
-                        Regex.IsMatch(name, @"^\p{L}.*\p{L}")) return new BossHud(name, bar, frame.Size);
+                string name = ReadBossName(crop, margin * scale * 3);
+                EldenTela.IsolateHudLetters(crop);
+                string contrasted = ReadBossName(crop, margin * scale * 3);
+                if (name == null) name = contrasted;
+                else if (contrasted != null) {
+                    string plain = Key(name), strong = Key(contrasted);
+                    if (strong.Length > plain.Length && strong.StartsWith(plain.Substring(0, Math.Min(5, plain.Length)),
+                        StringComparison.Ordinal)) name = contrasted;
                 }
+                if (name != null) return new BossHud(name, bar, frame.Size);
             }
+        }
+        return null;
+    }
+
+    private string ReadBossName(Bitmap crop, double maxLeft) {
+        foreach (var line in ReadText(crop).Lines) {
+            if (line.Words.Count == 0) continue;
+            var first = line.Words[0].BoundingRect;
+            if (first.X > maxLeft || first.Bottom < crop.Height * .49) continue;
+            var words = new List<string>();
+            double right = first.X;
+            foreach (var word in line.Words) {
+                if (words.Count > 0 && word.BoundingRect.X - right > first.Height * 1.45) break;
+                words.Add(word.Text);
+                right = word.BoundingRect.Right;
+            }
+            string name = Regex.Replace(string.Join(" ", words), @"\s+\d+[.,]?\d*\s*$", "");
+            name = Regex.Replace(name, @"^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$", "");
+            if (name.Length >= 3 && name.Length <= 80 && Regex.Matches(name, @"\p{L}").Count >= 3 &&
+                Regex.IsMatch(name, @"^\p{L}.*\p{L}")) return name;
         }
         return null;
     }
@@ -289,6 +388,7 @@ internal sealed class Attempt {
     private const string DateFormat = "yyyy-MM-dd HH:mm:ss zzz";
     public string Boss, Outcome;
     public int Number, Encounter;
+    public int? MinimumHealth;
     public DateTimeOffset Start;
     public DateTimeOffset? End;
 
@@ -298,7 +398,8 @@ internal sealed class Attempt {
             Start.ToString(DateFormat, CultureInfo.InvariantCulture),
             End.HasValue ? End.Value.ToString(DateFormat, CultureInfo.InvariantCulture) : "",
             Outcome, End.HasValue ? Math.Max(0, (int)(End.Value - Start).TotalSeconds).ToString(CultureInfo.InvariantCulture) : "",
-            Encounter.ToString(CultureInfo.InvariantCulture)
+            Encounter.ToString(CultureInfo.InvariantCulture),
+            MinimumHealth.HasValue ? MinimumHealth.Value.ToString(CultureInfo.InvariantCulture) : ""
         };
     }
 
@@ -308,19 +409,25 @@ internal sealed class Attempt {
             Start = DateTimeOffset.ParseExact(fields[2], DateFormat, CultureInfo.InvariantCulture),
             End = string.IsNullOrWhiteSpace(fields[3]) ? (DateTimeOffset?)null
                 : DateTimeOffset.ParseExact(fields[3], DateFormat, CultureInfo.InvariantCulture),
-            Outcome = fields[4], Encounter = fields.Length == 7 ? int.Parse(fields[6], CultureInfo.InvariantCulture) : 0
+            Outcome = fields[4], Encounter = fields.Length >= 7 ? int.Parse(fields[6], CultureInfo.InvariantCulture) : 0,
+            MinimumHealth = fields.Length == 8 && !string.IsNullOrWhiteSpace(fields[7])
+                ? (int?)int.Parse(fields[7], CultureInfo.InvariantCulture) : null
         };
     }
 }
 
 internal sealed class Tracker {
     private const string LegacyHeader = "Chefe;Tentativa;Inicio;Fim;Resultado;Duracao_s";
-    private const string Header = LegacyHeader + ";Encontro";
+    private const string EncounterHeader = LegacyHeader + ";Encontro";
+    private const string Header = EncounterHeader + ";MenorVida_pct";
     private readonly List<Attempt> history = new List<Attempt>();
-    private string candidate;
-    private DateTimeOffset candidateAt, lastBar, lastNamed, readyAt;
+    private BossHud candidate;
+    private DateTimeOffset candidateAt, lastBar, lastNamed, resultAt;
     private DateTimeOffset? missingSince;
-    private double lastWidth;
+    private double lastHealth;
+    private int? previousHealthSample;
+    private bool waitingForClear;
+    private int darkFrames, clearFrames;
     public readonly string Path;
     public Attempt Current { get; private set; }
     public Attempt Latest { get { return history.LastOrDefault(); } }
@@ -328,6 +435,7 @@ internal sealed class Tracker {
     public BossHud Anchor { get; private set; }
     public bool Dirty { get; private set; }
     public int Count { get { return history.Count; } }
+    public bool NeedsOutcome { get { return Current != null || candidate != null; } }
     public event Action<Attempt> Changed;
 
     public Tracker(string path) {
@@ -337,7 +445,7 @@ internal sealed class Tracker {
             parser.SetDelimiters(";");
             var columns = parser.ReadFields();
             string header = columns == null ? "" : string.Join(";", columns);
-            if (header != Header && header != LegacyHeader)
+            if (header != Header && header != EncounterHeader && header != LegacyHeader)
                 throw new InvalidDataException("O cabeçalho do histórico foi alterado.");
             while (!parser.EndOfData) {
                 var fields = parser.ReadFields();
@@ -357,61 +465,83 @@ internal sealed class Tracker {
     }
 
     public bool NeedsName(DateTimeOffset now, bool anchorVisible) {
-        return Current == null || !anchorVisible || missingSince.HasValue || now - lastNamed >= TimeSpan.FromSeconds(3);
+        return !waitingForClear && (Current == null || !anchorVisible || missingSince.HasValue ||
+            now - lastNamed >= TimeSpan.FromSeconds(3));
     }
 
     public bool WaitingForResult(DateTimeOffset now) {
         return Current != null && now - lastBar >= TimeSpan.FromSeconds(2);
     }
 
-    public void Observe(DateTimeOffset now, BossHud named, string outcome, double? matchedWidth) {
+    public void Observe(DateTimeOffset now, BossHud named, string outcome, double? matchedHealth, bool darkFrame = false) {
         if (Current == null) {
-            if (now < readyAt || named == null || outcome != null) { candidate = null; return; }
-            if (Confirm(named.Name, now)) Start(named, now);
+            if (waitingForClear) {
+                if (matchedHealth.HasValue) clearFrames = 0;
+                else if (++clearFrames >= 2) ReleaseResult();
+                return;
+            }
+            if (candidate != null && now - candidateAt > TimeSpan.FromSeconds(4)) candidate = null;
+            if (outcome != null && candidate != null) {
+                Start(candidate, now, null);
+                Complete(outcome, now, matchedHealth.HasValue);
+            } else if (named != null && Confirm(named, now)) Start(named, now, candidate.Health);
             return;
         }
         if (outcome != null) {
-            readyAt = now.AddSeconds(2.5);
-            Finish(outcome, now);
+            Complete(outcome, now, matchedHealth.HasValue);
             return;
         }
 
-        if (!matchedWidth.HasValue && !missingSince.HasValue) missingSince = now;
+        if (!matchedHealth.HasValue) {
+            if (!missingSince.HasValue) missingSince = now;
+            previousHealthSample = null;
+            if (darkFrame) darkFrames++;
+        }
         double gap = missingSince.HasValue ? (now - missingSince.Value).TotalSeconds : 0;
         if (named != null) {
             bool samePhase = SameName(named.Name, Anchor.Name);
             bool sameEncounter = SameName(named.Name, Current.Boss);
-            bool healthReset = named.HealthWidth >= .39 && (gap >= 7 ||
-                (gap >= 3 && named.HealthWidth - lastWidth >= .14));
+            bool recoveredHealth = named.Health - lastHealth >= .24;
+            bool healthReset = named.Health >= .84 && lastHealth > .14 &&
+                ((darkFrames >= 2 && gap >= 3.5) || (darkFrames > 0 && gap >= 1.5 && recoveredHealth) ||
+                    (gap >= 5 && recoveredHealth));
             bool retry = (samePhase || sameEncounter) && healthReset;
-            bool otherEncounter = !samePhase && !sameEncounter && !matchedWidth.HasValue && gap >= 5 && lastWidth > .15;
+            bool otherEncounter = !samePhase && !sameEncounter && !matchedHealth.HasValue && gap >= 5 && lastHealth > .15;
             if (retry || otherEncounter) {
-                if (Confirm(named.Name, now)) {
+                if (Confirm(named, now)) {
                     DateTimeOffset restartedAt = candidateAt;
+                    double firstHealth = candidate.Health;
                     Finish("Inconclusiva", lastBar);
                     candidateAt = restartedAt;
-                    Start(named, now);
+                    Start(named, now, firstHealth);
                 }
                 return;
             }
 
-            if (samePhase || (!matchedWidth.HasValue && Confirm(named.Name, now))) {
+            if (samePhase || (!matchedHealth.HasValue && Confirm(named, now))) {
                 Refresh(named, now);
+                if (RecordHealth(named.Health)) Notify(Current);
                 return;
             }
         }
 
-        // Brief OCR failures are normal during combat. A red line alone cannot keep an attempt open.
-        if (matchedWidth.HasValue && !missingSince.HasValue && now - lastNamed < TimeSpan.FromSeconds(8)) {
+        // A verified boss stays active across unreadable names as long as its HUD border is visible.
+        if (matchedHealth.HasValue) {
             lastBar = now;
-            lastWidth = matchedWidth.Value;
-        } else if ((now - lastBar).TotalSeconds >= (lastWidth <= .15 ? 42 : 14)) {
+            if (gap < 1.5) {
+                missingSince = null;
+                darkFrames = 0;
+                lastHealth = matchedHealth.Value;
+                if (RecordHealth(lastHealth)) Notify(Current);
+            }
+        } else if ((now - lastBar).TotalSeconds >= (lastHealth <= .15 ? 42 : 14)) {
             Finish("Inconclusiva", lastBar);
         }
     }
 
-    private bool Confirm(string boss, DateTimeOffset now) {
-        if (candidate != null && SameName(boss, candidate) && (now - candidateAt).TotalSeconds <= 3) return true;
+    private bool Confirm(BossHud boss, DateTimeOffset now) {
+        if (candidate != null && SameName(boss.Name, candidate.Name) && now - candidateAt <= TimeSpan.FromSeconds(4))
+            return true;
         candidate = boss;
         candidateAt = now;
         return false;
@@ -421,15 +551,22 @@ internal sealed class Tracker {
         string a = HudReader.Key(first);
         string b = HudReader.Key(second);
         if (a == b) return true;
-        if (Math.Min(a.Length, b.Length) < 8 || Math.Abs(a.Length - b.Length) > 1) return false;
-        if (a.Length > b.Length) { string swap = a; a = b; b = swap; }
-        int i = 0;
-        while (i < a.Length && a[i] == b[i]) i++;
-        return a.Length == b.Length ? a.Substring(i + 1) == b.Substring(i + 1)
-            : a.Substring(i) == b.Substring(i + 1);
+        int shorter = Math.Min(a.Length, b.Length);
+        if (shorter < 8) return false;
+        int edits = shorter >= 15 && a.Substring(0, 6) == b.Substring(0, 6) ? 2 : 1;
+        return MatchesWithEdits(a, b, 0, 0, edits);
     }
 
-    private void Start(BossHud named, DateTimeOffset now) {
+    private static bool MatchesWithEdits(string a, string b, int i, int j, int remaining) {
+        if (Math.Abs((a.Length - i) - (b.Length - j)) > remaining) return false;
+        while (i < a.Length && j < b.Length && a[i] == b[j]) { i++; j++; }
+        if (i == a.Length || j == b.Length) return a.Length - i + b.Length - j <= remaining;
+        return remaining > 0 && (MatchesWithEdits(a, b, i + 1, j + 1, remaining - 1) ||
+            MatchesWithEdits(a, b, i + 1, j, remaining - 1) ||
+            MatchesWithEdits(a, b, i, j + 1, remaining - 1));
+    }
+
+    private void Start(BossHud named, DateTimeOffset now, double? firstHealth) {
         var previous = LastWithName(named.Name);
         bool newEncounter = previous != null && previous.Outcome == "Vitória";
         Current = new Attempt {
@@ -439,8 +576,23 @@ internal sealed class Tracker {
             Start = candidateAt, Outcome = "Em andamento"
         };
         history.Add(Current);
+        previousHealthSample = null;
+        if (firstHealth.HasValue) RecordHealth(firstHealth.Value);
+        RecordHealth(named.Health);
         Refresh(named, now);
         Notify(Current);
+    }
+
+    private bool RecordHealth(double health) {
+        // A missing red fill is ambiguous. Zero is reserved for confirmed victories.
+        int? sample = health > 0 ? (int?)(health >= .97 ? 100 : Math.Max(1, (int)Math.Round(health * 100))) : null;
+        int? previous = previousHealthSample;
+        previousHealthSample = sample;
+        if (!previous.HasValue || !sample.HasValue) return false;
+        int confirmed = Math.Max(previous.Value, sample.Value);
+        if (Current.MinimumHealth.HasValue && Current.MinimumHealth.Value <= confirmed) return false;
+        Current.MinimumHealth = confirmed;
+        return true;
     }
 
     private Attempt LastWithName(string boss) {
@@ -449,15 +601,32 @@ internal sealed class Tracker {
 
     private void Refresh(BossHud named, DateTimeOffset now) {
         Anchor = named;
-        lastWidth = named.HealthWidth;
+        lastHealth = named.Health;
         lastNamed = lastBar = now;
         missingSince = null;
+        darkFrames = 0;
         candidate = null;
     }
 
     public void Offscreen(DateTimeOffset now) {
         candidate = null;
+        previousHealthSample = null;
+        if (waitingForClear && now - resultAt >= TimeSpan.FromSeconds(8)) ReleaseResult();
         if (Current != null && now - lastBar >= TimeSpan.FromSeconds(35)) Finish("Inconclusiva", lastBar);
+    }
+
+    private void Complete(string outcome, DateTimeOffset now, bool barVisible) {
+        var finishedAnchor = Anchor;
+        Finish(outcome, now);
+        Anchor = finishedAnchor;
+        waitingForClear = true;
+        clearFrames = barVisible ? 0 : 1;
+        resultAt = now;
+    }
+
+    private void ReleaseResult() {
+        waitingForClear = false;
+        Anchor = null;
     }
 
     public void Finish(string outcome, DateTimeOffset end) {
@@ -465,9 +634,12 @@ internal sealed class Tracker {
         var finished = Current;
         finished.End = end;
         finished.Outcome = outcome;
+        if (outcome == "Vitória") finished.MinimumHealth = 0;
         Current = null;
+        previousHealthSample = null;
         Anchor = null;
         missingSince = null;
+        darkFrames = 0;
         candidate = null;
         Notify(finished);
     }
@@ -593,8 +765,8 @@ internal sealed class MonitorWindow : Form {
         BackColor = CounterStyle.Canvas;
         ForeColor = CounterStyle.Text;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new System.Drawing.Size(870, 622);
-        MinimumSize = new System.Drawing.Size(720, 520);
+        ClientSize = new System.Drawing.Size(950, 622);
+        MinimumSize = new System.Drawing.Size(800, 520);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(26, 18, 26, 10), ColumnCount = 1, RowCount = 6 };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 78));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
@@ -677,7 +849,7 @@ internal sealed class MonitorWindow : Form {
         events.ClearSelection();
         UpdateSummary();
         tracker.Changed += AddEvent;
-        timer.Interval = 550;
+        timer.Interval = 350;
         timer.Tick += delegate { CheckScreen(); };
         timer.Start();
     }
@@ -738,6 +910,9 @@ internal sealed class MonitorWindow : Form {
         events.Columns.Add(HistoryColumn("Encontro", 12, 96));
         events.Columns.Add(HistoryColumn("Tentativa", 12, 96));
         events.Columns.Add(HistoryColumn("Resultado", 20, 106));
+        var healthColumn = HistoryColumn("Menor vida", 14, 103);
+        healthColumn.ToolTipText = "Menor porcentagem estimada de vida do chefe durante a tentativa.";
+        events.Columns.Add(healthColumn);
         events.Columns.Add(HistoryColumn("Início", 22, 119));
     }
 
@@ -750,6 +925,7 @@ internal sealed class MonitorWindow : Form {
     private static void SetHistoryRow(DataGridViewRow row, Attempt attempt) {
         row.Tag = attempt;
         row.SetValues(attempt.Boss, attempt.Encounter, attempt.Number, attempt.Outcome,
+            attempt.MinimumHealth.HasValue ? attempt.MinimumHealth.Value.ToString(CultureInfo.CurrentCulture) + "%" : "—",
             attempt.Start.ToLocalTime().ToString("dd/MM/yy HH:mm", CultureInfo.InvariantCulture));
         var result = row.Cells[3].Style;
         result.ForeColor = result.SelectionForeColor = CounterStyle.Result(attempt.Outcome);
@@ -788,21 +964,22 @@ internal sealed class MonitorWindow : Form {
                     lastFocus = now;
                     currentStatus = "Lendo a tela do Elden Ring.";
                     BossHud anchor = tracker.Anchor;
-                    var bars = EldenTela.FindBars(frame, anchor);
+                    var bars = EldenTela.FindBars(frame);
                     var matched = anchor == null ? null : bars.FirstOrDefault(bar => anchor.Matches(bar.X, bar.Y, frame.Size));
                     string outcome = null;
-                    if (tracker.Current != null && now >= nextOutcomeCheck) {
-                        outcome = reader.GetOutcome(frame, matched == null || matched.Width <= frame.Width * .15);
-                        nextOutcomeCheck = now.AddMilliseconds(550);
+                    if (tracker.NeedsOutcome && now >= nextOutcomeCheck) {
+                        outcome = reader.GetOutcome(frame, matched == null || matched.Health <= .25);
+                        nextOutcomeCheck = now.AddMilliseconds(350);
                     }
                     BossHud named = null;
                     if (outcome == null && bars.Count > 0 && tracker.NeedsName(now, matched != null) &&
                         (matched == null || now >= nextNameCheck)) {
                         var candidates = matched == null ? bars : new[] { matched }.Concat(bars.Where(bar => bar != matched));
                         named = reader.GetBoss(frame, candidates);
-                        nextNameCheck = now.AddMilliseconds(500);
+                        nextNameCheck = now.AddMilliseconds(350);
                     }
-                    tracker.Observe(now, named, outcome, matched == null ? (double?)null : (double)matched.Width / frame.Width);
+                    bool dark = tracker.Current != null && matched == null && EldenTela.IsDarkFrame(frame);
+                    tracker.Observe(now, named, outcome, matched == null ? (double?)null : matched.Health, dark);
                     bool waiting = tracker.WaitingForResult(now);
                     if (tracker.Current != null) currentStatus = (waiting ? "Aguardando desfecho · " : "Em combate · ") + tracker.Current.Boss;
                     Attempt shown = tracker.Current ?? tracker.Latest;
@@ -883,33 +1060,60 @@ internal static class Program {
         using (var red = new SolidBrush(Color.FromArgb(138, 31, 35))) {
             canvas.Clear(Color.FromArgb(23, 28, 35));
             Require(EldenTela.FindBars(example).Count == 0, "Identificou uma barra na imagem vazia.");
-            canvas.DrawString("Guardião da Árvore", font, Brushes.Ivory, 259, 626);
-            canvas.FillRectangle(red, 260, 645, 666, 5);
+            canvas.DrawString("Guardião da Árvore", font, Brushes.Ivory, 308, 553);
+            canvas.FillRectangle(red, 307, 571, 660, 6);
+            Require(EldenTela.FindBars(example).Count == 0, "Um risco vermelho no cenário virou barra.");
+            canvas.FillRectangle(Brushes.Tan, 300, 577, 676, 1);
             BossHud boss = reader.GetBoss(example, EldenTela.FindBars(example));
-            Require(boss != null && HudReader.Key(boss.Name) == "guardiaodaarvore", "Falhou a leitura do nome.");
-            var low = new BossHud(boss.Name, new EldenTela.Bar { X = 260, Y = 645, Width = 100 }, example.Size);
-            var phase = new BossHud("Guardião Dourado", new EldenTela.Bar { X = 260, Y = 659, Width = 666 }, example.Size);
+            Require(boss != null && HudReader.Key(boss.Name) == "guardiaodaarvore" && boss.Health > .84,
+                "Falhou a leitura do nome ou da barra cheia.");
+            canvas.FillRectangle(Brushes.Black, 300, 570, 676, 7);
+            var nearlyEmpty = reader.GetBoss(example, EldenTela.FindBars(example));
+            Require(nearlyEmpty != null && nearlyEmpty.Health <= .04, "Perdeu a barra sem preenchimento vermelho.");
+            var low = new BossHud(boss.Name, new EldenTela.Bar { X = 300, Y = 577, Health = .08 }, example.Size);
+            var damaged = new BossHud(boss.Name, new EldenTela.Bar { X = 300, Y = 577, Health = .55 }, example.Size);
+            var phase = new BossHud("Guardião Dourado", new EldenTela.Bar { X = 300, Y = 600, Health = .98 }, example.Size);
             var now = DateTimeOffset.Now;
             tracker.Observe(now, boss, null, null);
             Require(tracker.Count == 0, "Abriu tentativa antes da segunda leitura.");
-            tracker.Observe(now.AddSeconds(1), boss, null, null);
-            tracker.Save();
-            Require(tracker.Count == 1 && tracker.Current != null, "Não abriu tentativa.");
             using (var fadedRed = new SolidBrush(Color.FromArgb(66, 23, 24))) {
                 canvas.DrawString("VOCÊ MORREU", banner, fadedRed, 450, 325);
             }
             string defeat = reader.GetOutcome(example);
             Require(defeat == "Derrota", "Falhou o OCR da derrota: " + defeat);
-            tracker.Observe(now.AddSeconds(20), null, defeat, boss.HealthWidth);
-            tracker.Observe(now.AddSeconds(25), boss, null, null);
-            tracker.Observe(now.AddSeconds(26), boss, null, null);
-            tracker.Observe(now.AddSeconds(27), null, null, null);
-            Require(tracker.WaitingForResult(now.AddSeconds(30)), "O overlay não entrou em espera.");
-            tracker.Observe(now.AddSeconds(36), boss, null, boss.HealthWidth);
-            tracker.Observe(now.AddSeconds(37), boss, null, boss.HealthWidth);
-            Require(tracker.Count == 3 && tracker.Current.Number == 3, "O retorno rápido ficou na mesma tentativa.");
-            tracker.Observe(now.AddSeconds(40), low, null, low.HealthWidth);
-            tracker.Observe(now.AddSeconds(41), null, null, null);
+            tracker.Observe(now.AddSeconds(1), null, defeat, boss.Health);
+            Require(tracker.Count == 1 && tracker.Latest.Outcome == "Derrota", "Perdeu a derrota com apenas uma leitura do nome.");
+            tracker.Observe(now.AddSeconds(4), boss, null, boss.Health);
+            tracker.Observe(now.AddSeconds(5), boss, null, boss.Health);
+            Require(tracker.Count == 1, "Contou uma segunda tentativa antes de a barra anterior desaparecer.");
+            tracker.Observe(now.AddSeconds(6), null, null, null);
+            tracker.Observe(now.AddSeconds(7), null, null, null);
+            tracker.Observe(now.AddSeconds(8), boss, null, null);
+            tracker.Observe(now.AddSeconds(9), null, null, null);
+            var uncertain = new BossHud("Guardião da Arvroe", new EldenTela.Bar { X = 300, Y = 577, Health = .98 }, example.Size);
+            tracker.Observe(now.AddSeconds(10), uncertain, null, null);
+            Require(tracker.Count == 2 && tracker.Current.Number == 2 && tracker.Current.Boss == boss.Name,
+                "Perdeu o retorno com OCR intermitente.");
+
+            tracker.Observe(now.AddSeconds(11), null, null, null, true);
+            tracker.Observe(now.AddSeconds(20), boss, null, boss.Health);
+            tracker.Observe(now.AddSeconds(21), boss, null, boss.Health);
+            Require(tracker.Count == 2, "Uma pausa no HUD duplicou a tentativa com a mesma vida.");
+            tracker.Observe(now.AddSeconds(21.2), null, null, 0);
+            tracker.Observe(now.AddSeconds(21.5), null, null, .03);
+            tracker.Observe(now.AddSeconds(21.8), null, null, .90);
+            Require(tracker.Current.MinimumHealth == 90, "Uma leitura isolada baixou o mínimo para um valor incorreto.");
+            tracker.Observe(now.AddSeconds(22), damaged, null, damaged.Health);
+            tracker.Observe(now.AddSeconds(22.4), null, null, .54);
+            Require(tracker.Current.MinimumHealth == 55, "A menor vida confirmada não foi registrada.");
+            tracker.Observe(now.AddSeconds(23), null, null, null, true);
+            tracker.Observe(now.AddSeconds(26), boss, null, boss.Health);
+            tracker.Observe(now.AddSeconds(27), boss, null, boss.Health);
+            Require(tracker.Count == 3 && tracker.Current.Number == 3 && tracker.Current.MinimumHealth == 100,
+                "O retorno após carregamento reutilizou a tentativa ou a menor vida anterior.");
+
+            tracker.Observe(now.AddSeconds(40), low, null, low.Health);
+            tracker.Observe(now.AddSeconds(41), null, null, null, true);
             tracker.Observe(now.AddSeconds(62), phase, null, null);
             tracker.Observe(now.AddSeconds(63), phase, null, null);
             Require(tracker.Count == 3 && tracker.Current != null && tracker.Anchor == phase,
@@ -924,18 +1128,25 @@ internal static class Program {
             tracker.Observe(now.AddSeconds(70), null, victory, null);
             tracker.Save();
             tracker = new Tracker(path);
+            var reloaded = tracker.NewestFirst.ToArray();
+            Require(reloaded[0].MinimumHealth == 0 && reloaded[1].MinimumHealth == 55 && !reloaded[2].MinimumHealth.HasValue,
+                "A menor vida ou a ausência de leitura não sobreviveu à reabertura do histórico.");
+            Require(!Attempt.Parse(reloaded[0].Fields().Take(7).ToArray()).MinimumHealth.HasValue,
+                "Uma tentativa antiga ganhou uma medição que não existia.");
             tracker.Observe(now.AddSeconds(75), boss, null, null);
             tracker.Observe(now.AddSeconds(76), boss, null, null);
             Require(tracker.Current != null && tracker.Current.Encounter == 2 && tracker.Current.Number == 1,
                 "Um chefe homônimo continuou a contagem do encontro vencido.");
-            tracker.Observe(now.AddSeconds(82), null, null, boss.HealthWidth);
-            tracker.Observe(now.AddSeconds(98), null, null, boss.HealthWidth);
-            Require(tracker.Current == null, "Uma barra sem nome deixou a tentativa aberta.");
-            tracker.Observe(now.AddSeconds(100), boss, null, null);
-            tracker.Observe(now.AddSeconds(101), boss, null, null);
+            tracker.Observe(now.AddSeconds(82), null, null, boss.Health);
+            tracker.Observe(now.AddSeconds(98), null, null, boss.Health);
+            Require(tracker.Current != null, "O OCR intermitente encerrou um combate com a barra visível.");
+            tracker.Observe(now.AddSeconds(113), null, null, null);
+            Require(tracker.Current == null, "A tentativa ficou aberta após a barra desaparecer.");
+            tracker.Observe(now.AddSeconds(115), boss, null, null);
+            tracker.Observe(now.AddSeconds(116), boss, null, null);
             Require(tracker.Current != null && tracker.Current.Encounter == 2 && tracker.Current.Number == 2,
                 "A repetição foi separada do encontro atual.");
-            tracker.Offscreen(now.AddSeconds(141));
+            tracker.Offscreen(now.AddSeconds(152));
             Require(tracker.Current == null, "A perda prolongada de foco deixou a tentativa aberta.");
             tracker.Save();
             var lines = File.ReadAllLines(path);

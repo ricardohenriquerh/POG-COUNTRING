@@ -15,6 +15,7 @@ O arquivo `Tentativas-Elden-Ring.csv` fica na mesma pasta do executável. Para a
 ## Como a contagem funciona
 
 - Quando o texto na tela é reconhecido, o histórico registra **Vitória** ou **Derrota**. Se o combate terminar sem uma confirmação visual, o resultado pode ficar **Inconclusiva**.
+- **Menor vida** mostra a menor porcentagem estimada na barra de vida do chefe durante a tentativa. Uma vitória confirmada aparece como **0%**. Registros antigos e tentativas sem leituras confiáveis ficam sem porcentagem.
 - Após uma vitória registrada, o próximo chefe com o mesmo nome abre um novo encontro, começando na tentativa 1. Dois chefes com nomes idênticos encontrados antes de uma vitória podem compartilhar a contagem, pois ela se baseia na tela.
 - O reconhecimento de texto roda localmente pelo OCR do Windows. O programa precisa de pelo menos um idioma de OCR instalado e reconhece mensagens de fim de combate em português e inglês.
 
