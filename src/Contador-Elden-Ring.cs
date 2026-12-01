@@ -21,9 +21,9 @@ using Windows.Storage.Streams;
 [assembly: AssemblyTitle(Program.ProductName)]
 [assembly: AssemblyProduct(Program.ProductName)]
 [assembly: AssemblyDescription(Program.ProductName + " · Contador de tentativas de chefes do Elden Ring")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
-[assembly: AssemblyInformationalVersion("1.1.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyInformationalVersion("1.1.1")]
 
 internal static class EldenTela {
     [StructLayout(LayoutKind.Sequential)]
@@ -319,7 +319,7 @@ internal sealed class HudReader {
         return null;
     }
 
-    public string GetOutcome(Bitmap frame, bool checkGold = true) {
+    public string GetOutcome(Bitmap frame, bool checkGold = true, bool checkGodrickReward = false) {
         int left = (int)(frame.Width * .12);
         var area = new Rectangle(left, (int)(frame.Height * .37), frame.Width - left * 2, (int)(frame.Height * .27));
         using (var crop = EldenTela.Crop(frame, area, 1700)) {
@@ -333,6 +333,15 @@ internal sealed class HudReader {
         if (checkGold) {
             using (var crop = EldenTela.Crop(frame, area, 1700)) {
                 if (EldenTela.IsolateBannerText(crop, true) && Classify(ReadText(crop).Text) == "Vitória")
+                    return "Vitória";
+            }
+        }
+        if (checkGodrickReward) {
+            var rewards = new Rectangle((int)(frame.Width * .12), (int)(frame.Height * .31),
+                (int)(frame.Width * .87), (int)(frame.Height * .50));
+            using (var crop = EldenTela.Crop(frame, rewards, 1800)) {
+                string key = Key(ReadText(crop).Text);
+                if (Regex.IsMatch(key, "granderunadegodrick|lembrancadoenxertado|godricksgreatrune|remembranceofthegrafted"))
                     return "Vitória";
             }
         }
@@ -436,6 +445,12 @@ internal sealed class Tracker {
     public bool Dirty { get; private set; }
     public int Count { get { return history.Count; } }
     public bool NeedsOutcome { get { return Current != null || candidate != null; } }
+    public bool MayShowGodrickReward {
+        get {
+            return Current != null && Current.MinimumHealth.HasValue && Current.MinimumHealth.Value <= 12 &&
+                HudReader.Key(Current.Boss).StartsWith("godrick", StringComparison.Ordinal);
+        }
+    }
     public event Action<Attempt> Changed;
 
     public Tracker(string path) {
@@ -534,10 +549,13 @@ internal sealed class Tracker {
                 lastHealth = matchedHealth.Value;
                 if (RecordHealth(lastHealth)) Notify(Current);
             }
-        } else if ((now - lastBar).TotalSeconds >= (lastHealth <= .15 ? 42 : 14)) {
+        } else if ((now - lastBar).TotalSeconds >= (MayBePhaseTransition ? 120 : (lastHealth <= .15 ? 42 : 14))) {
             Finish("Inconclusiva", lastBar);
         }
     }
+
+    // A boss can lose its HUD for the duration of a scripted scene at mid health.
+    private bool MayBePhaseTransition { get { return lastHealth >= .30 && lastHealth <= .65; } }
 
     private bool Confirm(BossHud boss, DateTimeOffset now) {
         if (candidate != null && SameName(boss.Name, candidate.Name) && now - candidateAt <= TimeSpan.FromSeconds(4))
@@ -612,7 +630,8 @@ internal sealed class Tracker {
         candidate = null;
         previousHealthSample = null;
         if (waitingForClear && now - resultAt >= TimeSpan.FromSeconds(8)) ReleaseResult();
-        if (Current != null && now - lastBar >= TimeSpan.FromSeconds(35)) Finish("Inconclusiva", lastBar);
+        if (Current != null && now - lastBar >= TimeSpan.FromSeconds(MayBePhaseTransition ? 120 : 35))
+            Finish("Inconclusiva", lastBar);
     }
 
     private void Complete(string outcome, DateTimeOffset now, bool barVisible) {
@@ -968,7 +987,8 @@ internal sealed class MonitorWindow : Form {
                     var matched = anchor == null ? null : bars.FirstOrDefault(bar => anchor.Matches(bar.X, bar.Y, frame.Size));
                     string outcome = null;
                     if (tracker.NeedsOutcome && now >= nextOutcomeCheck) {
-                        outcome = reader.GetOutcome(frame, matched == null || matched.Health <= .25);
+                        outcome = reader.GetOutcome(frame, matched == null || matched.Health <= .25,
+                            matched == null && tracker.MayShowGodrickReward);
                         nextOutcomeCheck = now.AddMilliseconds(350);
                     }
                     BossHud named = null;
@@ -1125,6 +1145,7 @@ internal static class Program {
             string victory = reader.GetOutcome(example);
             Require(victory == "Vitória" && HudReader.Classify("INIMIGO DERRUBADO") == "Vitória" &&
                 HudReader.Classify("GREAT ENEMY FELLED") == "Vitória", "Falhou a leitura da vitória.");
+            TestGodrick(path, reader, example, canvas, now);
             tracker.Observe(now.AddSeconds(70), null, victory, null);
             tracker.Save();
             tracker = new Tracker(path);
@@ -1155,5 +1176,34 @@ internal static class Program {
                 && new Tracker(path).Count == 5, "Falha ao validar o CSV.");
         }
         Console.WriteLine("OK: vitória e derrota em português, encontros homônimos após reabrir, troca de fase e CSV.");
+    }
+
+    private static void TestGodrick(string path, HudReader reader, Bitmap frame, Graphics canvas, DateTimeOffset now) {
+        var tracker = new Tracker(path + "." + Guid.NewGuid().ToString("N"));
+        var full = new BossHud("Godrick, o Enxertado", new EldenTela.Bar { X = 300, Y = 577, Health = 1 }, frame.Size);
+        var secondPhase = new BossHud(full.Name, new EldenTela.Bar { X = 300, Y = 577, Health = .47 }, frame.Size);
+        tracker.Observe(now, full, null, null);
+        tracker.Observe(now.AddSeconds(1), full, null, null);
+        tracker.Observe(now.AddSeconds(56), secondPhase, null, .47);
+        for (int second = 57; second < 114; second++) {
+            tracker.Observe(now.AddSeconds(second), null, null, null, second == 57 || second == 58);
+        }
+        Require(tracker.Current != null && tracker.Count == 1, "A cinemática encerrou a tentativa do Godrick.");
+        tracker.Observe(now.AddSeconds(114), secondPhase, null, .47);
+        tracker.Observe(now.AddSeconds(115), secondPhase, null, .47);
+        Require(tracker.Current.Number == 1 && tracker.Current.MinimumHealth == 47, "A troca de fase duplicou a tentativa.");
+        tracker.Observe(now.AddSeconds(161), null, null, .01);
+        tracker.Observe(now.AddSeconds(162), null, null, .01);
+        Require(tracker.MayShowGodrickReward, "A leitura da recompensa não foi habilitada após o golpe final.");
+
+        canvas.Clear(Color.FromArgb(24, 27, 31));
+        using (var reward = new Font("Georgia", 22, FontStyle.Regular, GraphicsUnit.Pixel)) {
+            canvas.DrawString("Lembrança do Enxertado", reward, Brushes.Ivory, 465, 490);
+        }
+        Require(reader.GetOutcome(frame) == null, "A recompensa foi aceita sem o contexto do Godrick.");
+        string outcome = reader.GetOutcome(frame, true, tracker.MayShowGodrickReward);
+        tracker.Observe(now.AddSeconds(170), null, outcome, null);
+        Require(tracker.Current == null && tracker.Count == 1 && tracker.Latest.Outcome == "Vitória" &&
+            tracker.Latest.MinimumHealth == 0, "A recompensa não fechou a tentativa original como vitória.");
     }
 }
